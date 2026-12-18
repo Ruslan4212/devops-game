@@ -72,6 +72,78 @@ if (!html.includes(finalApi)) {
   html = html.replace(matches[0], finalApi);
 }
 
+// Ошибки уроков ведутся отдельным модулем, но состояние повторения остаётся
+// источником истины движка. Хук стоит в единственной retry-ветке applyResult:
+// служебные команды сюда не попадают, а async-проверка наставника не удваивает
+// попытку — она вызывает applyResult только после фактического отказа.
+const retryHook = 'function Rs(e){e.status==="advance"?(e.printOut&&Pe(e.printOut,e.printTone??null),wa()):(Pe(e.feedback,"warn"),Q&&Jc(Q,{kind:"failed",reason:e.feedback}),pn(),B("#cmd").focus())}';
+const finalRetryHook = 'function Rs(e){e.status==="advance"?(e.printOut&&Pe(e.printOut,e.printTone??null),wa()):(Pe(e.feedback,"warn"),Q&&Jc(Q,{kind:"failed",reason:e.feedback}),Q&&!String(e.feedback).includes("Засчитано ")&&(()=>{try{window.TOAMistakes?.recordLesson(Q.lesson.id,Q.stepIx)}catch{}})(),pn(),B("#cmd").focus())}';
+if (!html.includes(finalRetryHook)) {
+  const count = html.split(retryHook).length - 1;
+  if (count !== 1) throw new Error(`Expected one lesson retry hook; found ${count}`);
+  html = html.replace(retryHook, finalRetryHook);
+}
+
+const replayStateAnchor = 'let G=Mh(),Q=null,Zc=null;';
+const replayStateFinal = 'let G=Mh(),Q=null,Zc=null,toaLessonReplay=null;';
+if (!html.includes(replayStateFinal)) {
+  const count = html.split(replayStateAnchor).length - 1;
+  if (count !== 1) throw new Error(`Expected one lesson state anchor; found ${count}`);
+  html = html.replace(replayStateAnchor, replayStateFinal);
+}
+
+const lessonStartAnchor = 'const s=G.lessonState?.id===e?G.lessonState:void 0,i=!!s&&(s.stepIx>0||s.actions.length>0);G.cur=e,Q=i?di.fromState(n,s,{strict:!!G.strict}):new di(n,{strict:!!G.strict}),G.lessonState=Q.snapshot(),Fe(),$i(),';
+const lessonStartFinal = 'const s=!toaLessonReplay&&G.lessonState?.id===e?G.lessonState:void 0,i=!!s&&(s.stepIx>0||s.actions.length>0);toaLessonReplay||(G.cur=e),Q=i?di.fromState(n,s,{strict:!!G.strict}):new di(n,{strict:!!G.strict}),toaLessonReplay||(G.lessonState=Q.snapshot(),Fe()),$i(),';
+if (!html.includes(lessonStartFinal)) {
+  const count = html.split(lessonStartAnchor).length - 1;
+  if (count !== 1) throw new Error(`Expected one lesson start persistence anchor; found ${count}`);
+  html = html.replace(lessonStartAnchor, lessonStartFinal);
+}
+
+const lessonPersistAnchor = 'function tf(){!Q||Q.finished||(G.lessonState=Q.snapshot(),Fe())}';
+const lessonPersistFinal = 'function tf(){!Q||Q.finished||toaLessonReplay||(G.lessonState=Q.snapshot(),Fe())}';
+if (!html.includes(lessonPersistFinal)) {
+  const count = html.split(lessonPersistAnchor).length - 1;
+  if (count !== 1) throw new Error(`Expected one lesson snapshot anchor; found ${count}`);
+  html = html.replace(lessonPersistAnchor, lessonPersistFinal);
+}
+
+const finishLessonAnchor = 'function af(){if(!Q)return;G.lessonState?.id===Q.lesson.id&&(G.lessonState=void 0);';
+const finishLessonFinal = 'function af(){if(!Q)return;if(toaLessonReplay){He("Урок повторён"),returnReplay();return}G.lessonState?.id===Q.lesson.id&&(G.lessonState=void 0);';
+if (!html.includes(finishLessonFinal)) {
+  const count = html.split(finishLessonAnchor).length - 1;
+  if (count !== 1) throw new Error(`Expected one lesson completion anchor; found ${count}`);
+  html = html.replace(finishLessonAnchor, finishLessonFinal);
+}
+
+const routeAnchor = 'function ba(){const e=Jp();e!=="terminal"&&Xp(),';
+const routeFinal = 'function ba(){const e=Jp();toaLessonReplay&&e!=="lesson"&&returnReplay(!1),e!=="terminal"&&Xp(),';
+if (!html.includes(routeFinal)) {
+  const count = html.split(routeAnchor).length - 1;
+  if (count !== 1) throw new Error(`Expected one route transition anchor; found ${count}`);
+  html = html.replace(routeAnchor, routeFinal);
+}
+
+const resetHook = '$h(),G={xp:0,done:{},cur:null,hints:{}}';
+const finalResetHook = '$h(),window.TOAMistakes?.clear(),G={xp:0,done:{},cur:null,hints:{}}';
+if (!html.includes(finalResetHook)) {
+  const count = html.split(resetHook).length - 1;
+  if (count !== 1) throw new Error(`Expected one progress reset hook; found ${count}`);
+  html = html.replace(resetHook, finalResetHook);
+}
+
+// Экспорт для раздела «Мои ошибки». Эти имена — локальные имена того же
+// module-бандла: Cu — штатный recordAnswer движка, Fe — штатный persist,
+// sl — текущий buildReviewPool, jn — DRILL_UNITS.
+const mistakesApi = 'window.TOAMistakesAPI={progress:()=>G,reviewPool:()=>sl(),lessons:()=>_e,drillUnits:()=>jn,recordAnswer:(e,t)=>(G.reviewStats=Cu(G.reviewStats??{},e,!!t,Date.now()),Fe(),G.reviewStats),openLesson:openReplayLesson,returnToCourse:returnReplay,replaying:()=>!!toaLessonReplay};';
+const replayApi = 'function cloneReplayState(e){try{return e==null?e:JSON.parse(JSON.stringify(e))}catch{return e}}function returnReplay(e=!0){if(!toaLessonReplay)return!1;const t=toaLessonReplay;toaLessonReplay=null,Q=t.run,G.cur=t.cur,G.lessonState=cloneReplayState(t.lessonState),B("#out").innerHTML=t.out,$s(Q?.world??null);if(e){Ie="lesson";location.hash==="#/lesson"?ba():_a("lesson")}return!0}function openReplayLesson(e){if(toaLessonReplay)return!1;const t=Kr(e);if(!t||!da(t,G))return!1;if(Q?.lesson.id===e){_a("lesson");return!0}if(!G.done?.[e])return!1;toaLessonReplay={run:Q,cur:G.cur,lessonState:cloneReplayState(G.lessonState),out:B("#out").innerHTML};try{ft(e);return!0}catch{const n=toaLessonReplay;toaLessonReplay=null;Q=n.run;G.cur=n.cur;G.lessonState=n.lessonState;return!1}}'+mistakesApi;
+const bundleEnd = 'const l1=Object.freeze(Object.defineProperty({__proto__:null,renderIconsSheet:c1},Symbol.toStringTag,{value:"Module"}));</script>';
+if (!html.includes(mistakesApi)) {
+  const count = html.split(bundleEnd).length - 1;
+  if (count !== 1) throw new Error(`Expected one inline bundle end; found ${count}`);
+  html = html.replace(bundleEnd, `const l1=Object.freeze(Object.defineProperty({__proto__:null,renderIconsSheet:c1},Symbol.toStringTag,{value:"Module"}));${replayApi}</script>`);
+}
+
 const script = '<script type="module" src="./projects.js"></script>';
 if (!html.includes(script)) {
   const count = html.split("</body>").length - 1;
@@ -91,6 +163,13 @@ if (!html.includes(learningScript)) {
   const count = html.split("</body>").length - 1;
   if (count !== 1) throw new Error(`Expected one closing body tag; found ${count}`);
   html = html.replace("</body>", `${learningScript}\n  </body>`);
+}
+
+const mistakesScript = '<script type="module" src="./mistakes.js"></script>';
+if (!html.includes(mistakesScript)) {
+  const count = html.split(learningScript).length - 1;
+  if (count !== 1) throw new Error(`Expected one learning script; found ${count}`);
+  html = html.replace(learningScript, `${learningScript}\n  ${mistakesScript}`);
 }
 
 const mobileNavScript = `<script>
