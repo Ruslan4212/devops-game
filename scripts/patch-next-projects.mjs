@@ -76,7 +76,35 @@ const script = '<script type="module" src="./projects.js"></script>';
 if (!html.includes(script)) {
   const count = html.split("</body>").length - 1;
   if (count !== 1) throw new Error(`Expected one closing body tag; found ${count}`);
-  html = html.replace("</body>", `${script}</body>`);
+  html = html.replace("</body>", `${script}\n  </body>`);
+}
+
+const polishLink = '<link rel="stylesheet" href="./polish.css" />';
+if (!html.includes(polishLink)) {
+  const count = html.split("</head>").length - 1;
+  if (count !== 1) throw new Error(`Expected one closing head tag; found ${count}`);
+  html = html.replace("</head>", `    ${polishLink}\n  </head>`);
+}
+
+const learningScript = '<script type="module" defer src="./learning.js"></script>';
+if (!html.includes(learningScript)) {
+  const count = html.split("</body>").length - 1;
+  if (count !== 1) throw new Error(`Expected one closing body tag; found ${count}`);
+  html = html.replace("</body>", `${learningScript}\n  </body>`);
+}
+
+const mobileNavScript = `<script>
+    document.addEventListener("click", (event) => {
+      const link = event.target.closest(".side a");
+      if (!link || window.matchMedia("(min-width: 821px)").matches) return;
+      document.body.classList.remove("rail-open");
+      document.getElementById("railToggle")?.setAttribute("aria-expanded", "false");
+    });
+  </script>`;
+if (!html.includes('document.body.classList.remove("rail-open")')) {
+  const count = html.split("</body>").length - 1;
+  if (count !== 1) throw new Error(`Expected one closing body tag; found ${count}`);
+  html = html.replace("</body>", `${mobileNavScript}\n  </body>`);
 }
 
 await writeFile(file, html);

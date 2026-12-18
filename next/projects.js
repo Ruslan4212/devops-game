@@ -200,15 +200,123 @@ export const PROJECT_REVIEWS = {
 const STORAGE_PREFIX = "toa_project_world_v1:";
 const ACTIVE_KEY = "toa_active_project_v1";
 const REVIEW_PREFIX = "toa_project_review_v1:";
+const volatileWorlds = new Map();
+const volatileReviews = new Map();
+let volatileActiveId = "";
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-function readWorld(id) {
-  try { return JSON.parse(localStorage.getItem(STORAGE_PREFIX + id) || "null"); } catch { return null; }
+function storageArea(storage) {
+  if (storage) return storage;
+  try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; }
 }
-function activeId() { try { return localStorage.getItem(ACTIVE_KEY) || ""; } catch { return ""; } }
 function findProject(id) { return id === CAPSTONE.id ? CAPSTONE : PROJECTS.find((p) => p.id === id); }
 function reviewFor(project) { return PROJECT_REVIEWS[project.id]; }
-function reviewPassed(project) { try { return localStorage.getItem(REVIEW_PREFIX + project.id) === "passed"; } catch { return false; } }
+function activeId() {
+  const storage = storageArea();
+  if (findProject(volatileActiveId)) return volatileActiveId;
+  try {
+    const id = storage?.getItem(ACTIVE_KEY) || "";
+    return findProject(id) ? id : "";
+  } catch { return ""; }
+}
+function isRestorableWorld(world, id) {
+  return Boolean(
+    world && typeof world === "object" && !Array.isArray(world)
+      && world.toaProjectId === id
+      && world.fs?.type === "dir"
+      && world.fs.children && typeof world.fs.children === "object"
+      && typeof world.cwd === "string"
+      && world.env && typeof world.env === "object"
+      && Array.isArray(world.log),
+  );
+}
+export function readProjectWorld(id, storage) {
+  if (!findProject(id)) return null;
+  const volatile = volatileWorlds.get(id);
+  if (isRestorableWorld(volatile, id)) return volatile;
+  const area = storageArea(storage);
+  try {
+    const raw = area?.getItem(STORAGE_PREFIX + id);
+    if (!raw) return null;
+    const world = JSON.parse(raw);
+    return isRestorableWorld(world, id) ? world : null;
+  } catch { return null; }
+}
+function readWorld(id) { return readProjectWorld(id); }
+export function saveProjectWorld(world, storage) {
+  const id = world?.toaProjectId;
+  if (!findProject(id)) return false;
+  volatileWorlds.set(id, world);
+  const area = storageArea(storage);
+  try {
+    if (!area) return false;
+    area.setItem(STORAGE_PREFIX + id, JSON.stringify(world));
+    return true;
+  } catch { return false; }
+}
+function showStorageWarning() {
+  if (typeof window === "undefined") return;
+  const message = "Не удалось сохранить прогресс проекта в браузере. Работа продолжается в этой вкладке; не закрывай её и проверь настройки хранилища.";
+  try {
+    window.dispatchEvent(new CustomEvent("toa-project-storage-error", { detail: { message } }));
+    const host = document.querySelector("#pageView") || document.body;
+    if (!host || host.querySelector("[data-toa-storage-warning]")) return;
+    const notice = document.createElement("div");
+    notice.dataset.toaStorageWarning = "true";
+    notice.setAttribute("role", "alert");
+    notice.style.cssText = "margin:12px 0;padding:10px 12px;border:1px solid #d8844b;border-radius:8px;background:rgba(216,132,75,.14);color:inherit";
+    notice.textContent = message;
+    host.prepend(notice);
+  } catch { /* notification must not break the terminal */ }
+}
+function saveWorldAndWarn(world) {
+  if (!saveProjectWorld(world)) {
+    if (typeof window === "undefined") showStorageWarning();
+    else setTimeout(showStorageWarning, 50);
+  }
+}
+function removeProjectStorage(id, storage) {
+  volatileWorlds.delete(id);
+  volatileReviews.delete(id);
+  const area = storageArea(storage);
+  try {
+    area?.removeItem(STORAGE_PREFIX + id);
+    area?.removeItem(REVIEW_PREFIX + id);
+    return true;
+  } catch { return false; }
+}
+export function resetProject(id, { confirm = true } = {}) {
+  const project = findProject(id);
+  if (!project) return false;
+  if (confirm && typeof window !== "undefined" && typeof window.confirm === "function") {
+    try { if (!window.confirm(`Сбросить прогресс проекта «${project.title}»?`)) return false; } catch { return false; }
+  }
+  const removed = removeProjectStorage(id);
+  if (!removed) showStorageWarning();
+  if (typeof window !== "undefined" && activeId() === id && window.TOAProjectApp) {
+    const world = seedWorld(project);
+    window.TOAProjectApp.setWorld(world);
+    saveWorldAndWarn(world);
+  }
+  return true;
+}
+function reviewPassed(project) {
+  if (volatileReviews.get(project.id) === true) return true;
+  const storage = storageArea();
+  try { return storage?.getItem(REVIEW_PREFIX + project.id) === "passed"; } catch { return false; }
+}
+function markReviewPassed(project) {
+  volatileReviews.set(project.id, true);
+  const storage = storageArea();
+  try {
+    if (!storage) { showStorageWarning(); return false; }
+    storage.setItem(REVIEW_PREFIX + project.id, "passed");
+    return true;
+  } catch {
+    showStorageWarning();
+    return false;
+  }
+}
 function projectFileNode(world, path) {
   if (!world?.fs || !path) return null;
   const parts = path.split("/").filter(Boolean);
@@ -220,21 +328,34 @@ function projectFile(world, path) {
   const node = projectFileNode(world, path);
   return node ? String(node.content ?? "") : null;
 }
+function safeRegExp(pattern, flags = "") {
+  try { return new RegExp(pattern, flags); } catch { return null; }
+}
 function taskSatisfied(task, world) {
+  if (!task || !world || typeof world !== "object") return false;
+  const commandPattern = safeRegExp(task.pattern);
+  if (!commandPattern) return false;
   const log = Array.isArray(world?.log) ? world.log : [];
-  const commandSucceeded = log.some((entry) => entry?.code === 0 && new RegExp(task.pattern).test(String(entry.cmd || "").trim()));
-  if (!commandSucceeded || (task.verify && !task.verify(world))) return false;
+  const commandSucceeded = log.some((entry) => entry?.code === 0 && commandPattern.test(String(entry.cmd || "").trim()));
+  if (!commandSucceeded) return false;
+  if (task.verify) {
+    try { if (!task.verify(world)) return false; } catch { return false; }
+  }
   if (!task.outputPattern) return true;
+  const outputPattern = safeRegExp(task.outputPattern, "i");
+  if (!outputPattern) return false;
   const evidence = Array.isArray(world?.toaCommandEvidence) ? world.toaCommandEvidence : [];
-  return evidence.some((item) => item?.code === 0 && new RegExp(task.pattern).test(String(item.command || "").trim()) && new RegExp(task.outputPattern, "i").test(String(item.output || "")));
+  return evidence.some((item) => item?.code === 0 && commandPattern.test(String(item.command || "").trim()) && outputPattern.test(String(item.output || "")));
 }
 export function projectTaskCompletion(project, world) {
+  if (!project || !Array.isArray(project.tasks) || !world || typeof world !== "object") return project?.tasks?.map(() => false) || [];
+  if (world.toaProjectId && world.toaProjectId !== project.id) return project.tasks.map(() => false);
   return project.tasks.map((task) => taskSatisfied(task, world));
 }
 export function summarizeProjectProgress({ worlds = {}, reviews = {} } = {}) {
   const topics = PROJECTS.map((project) => {
     const tasksDone = projectTaskCompletion(project, worlds[project.id]).filter(Boolean).length;
-    return { id: project.id, act: project.act, title: project.title, tasksDone, tasksTotal: project.tasks.length, reviewPassed: Boolean(reviews[project.id]) };
+    return { id: project.id, act: project.act, title: project.title, tasksDone, tasksTotal: project.tasks.length, reviewPassed: reviews[project.id] === true };
   });
   const capstoneDone = projectTaskCompletion(CAPSTONE, worlds[CAPSTONE.id]).filter(Boolean).length;
   return {
@@ -267,7 +388,7 @@ export function buildPortfolioMarkdown({ worlds = {}, reviews = {} } = {}) {
       const output = String(result?.output || "Команда выполнена; симулятор не вернул текстовый вывод.").trim().replace(/```/g, "'''");
       return `- [x] ${task.title} — \`${String(entry.cmd).trim()}\`\n\n  Результат:\n\n  > ${output.replace(/\n/g, "\n  > ")}`;
     });
-    return `## ${project.title}\n\n**Цель:** ${project.goal}\n\n**Результат:** ${project.output}\n\n**Практика:** ${tasks.join("\n")}\n\n**Проверка понимания:** ${reviews[project.id] ? "пройдена" : "не пройдена"}`;
+    return `## ${project.title}\n\n**Цель:** ${project.goal}\n\n**Результат:** ${project.output}\n\n**Практика:** ${tasks.join("\n")}\n\n**Проверка понимания:** ${reviews[project.id] === true ? "пройдена" : "не пройдена"}`;
   });
   return `# Портфолио: DevOps-практика на проекте «Магазин Рядом»\n\nСформировано: ${date}\n\nЭто отчёт о шагах, выполненных в учебном виртуальном терминале. Он не подтверждает работу с production-системами.\n\n${sections.join("\n\n---\n\n")}\n`;
 }
@@ -311,20 +432,43 @@ function seedWorld(project) {
   return world;
 }
 
-function saveWorld(world) {
-  if (!world?.toaProjectId) return;
-  try { localStorage.setItem(STORAGE_PREFIX + world.toaProjectId, JSON.stringify(world)); } catch { /* storage can be disabled */ }
-}
 function activate(id) {
   const project = findProject(id);
-  if (!project) return;
+  if (!project || !window.TOAProjectApp) return false;
   const app = window.TOAProjectApp;
   const current = app.getWorld();
-  if (current?.toaProjectId) saveWorld(current);
+  if (current?.toaProjectId) saveWorldAndWarn(current);
   const world = readWorld(id) || seedWorld(project);
   app.setWorld(world);
-  saveWorld(world);
-  localStorage.setItem(ACTIVE_KEY, id);
+  saveWorldAndWarn(world);
+  volatileActiveId = id;
+  let persisted = true;
+  try {
+    const storage = storageArea();
+    if (!storage) persisted = false;
+    else storage.setItem(ACTIVE_KEY, id);
+  } catch { persisted = false; }
+  if (!persisted && typeof window !== "undefined") setTimeout(showStorageWarning, 50);
+  return true;
+}
+function leaveProject() {
+  if (typeof window === "undefined" || !window.TOAProjectApp) return false;
+  const current = window.TOAProjectApp.getWorld?.();
+  if (current?.toaProjectId) saveWorldAndWarn(current);
+  volatileActiveId = "";
+  let cleared = true;
+  try {
+    const storage = storageArea();
+    if (!storage) cleared = false;
+    else storage.removeItem(ACTIVE_KEY);
+  } catch { cleared = false; }
+  const sandbox = window.TOAProjectApp.newWorld?.();
+  if (sandbox) window.TOAProjectApp.setWorld(sandbox);
+  if (typeof location !== "undefined") location.hash = "#/terminal";
+  // Hash may already be #/terminal, so assignment alone would leave the project panel visible.
+  try { window.dispatchEvent(new Event("hashchange")); } catch { /* navigation is best effort */ }
+  if (!cleared) setTimeout(showStorageWarning, 50);
+  return true;
 }
 function progressFor(project) {
   const flags = completedTasks(project);
@@ -406,6 +550,12 @@ function terminalWork(container) {
     (termCard || container).insertAdjacentElement("afterend", panel);
   }
   panel.innerHTML = `<div class="toa-work-head"><div><p class="toa-eyebrow">${id === CAPSTONE.id ? "ИТОГОВЫЙ ПРОЕКТ" : `ПРОЕКТ · АКТ ${project.act}`}</p><h2>${escapeHtml(project.title)}</h2><p>${escapeHtml(project.goal)}</p></div><button class="btn" type="button" data-project-home>К списку проектов</button></div><div class="toa-work-progress"><span>Практика: ${progress.done} из ${progress.total} шагов · ${checked ? "проверка понимания пройдена" : "проверка понимания впереди"}</span><progress max="${progress.total}" value="${progress.done}"></progress></div>${next ? `<div class="toa-current-task"><span class="toa-task-index">ШАГ ${nextIndex + 1}</span><h3>${escapeHtml(next.title)}</h3><p>${escapeHtml(next.instruction)}</p><details><summary>Зачем это нужно и подсказка</summary><p>${escapeHtml(next.why)}</p><code>${escapeHtml(next.hint)}</code></details><p class="toa-terminal-cue">Выполни команду в терминале выше. Шаг отметится после успешного выполнения.</p></div>` : checked ? `<div class="toa-finished"><h3>Проект завершён</h3><p>${escapeHtml(project.output)}</p>${id !== CAPSTONE.id ? `<p>Теперь переходи к следующему проекту по теме. Итоговый capstone откроется после завершения всех 14 тематических проектов и проверок понимания.</p>` : "<p>Ты провёл сервис через подготовку, релиз, эксплуатацию и диагностику.</p>"}</div>` : reviewMarkup(project)}<ol class="toa-stage-list">${stageMarkup(project, project.tasks, currentWorld)}</ol>`;
+  const freeTerminal = document.createElement("button");
+  freeTerminal.className = "btn";
+  freeTerminal.type = "button";
+  freeTerminal.dataset.projectFreeTerminal = "true";
+  freeTerminal.textContent = "В свободный терминал";
+  panel.querySelector("[data-project-home]")?.insertAdjacentElement("afterend", freeTerminal);
 }
 
 function refreshCurrent() {
@@ -424,7 +574,7 @@ function persistAfterCommand(world, command, result) {
       recordedAt: new Date().toISOString(),
     });
     world.toaCommandEvidence = world.toaCommandEvidence.slice(-300);
-    saveWorld(world);
+    saveWorldAndWarn(world);
     window.dispatchEvent(new CustomEvent("toa-project-command", { detail: { projectId: world.toaProjectId, command } }));
   }
 }
@@ -476,18 +626,19 @@ export function projectDataIsValid() {
   const ids = new Set();
   for (const project of [...PROJECTS, CAPSTONE]) {
     const review = PROJECT_REVIEWS[project.id];
-    if (ids.has(project.id) || project.tasks.length < 3 || !review || review.options.length !== 3 || review.answer < 0 || review.answer >= review.options.length) return false;
+    const expectedTaskCount = project.id === CAPSTONE.id ? 14 : 3;
+    if (!project || !project.id || !project.directory || ids.has(project.id) || !Array.isArray(project.tasks) || project.tasks.length !== expectedTaskCount || !review || !review.question || !review.explain || !Array.isArray(review.options) || review.options.length !== 3 || !Number.isInteger(review.answer) || review.answer < 0 || review.answer >= review.options.length) return false;
     ids.add(project.id);
     for (const task of project.tasks) {
-      try { new RegExp(task.pattern); } catch { return false; }
-      if (!task.title || !task.instruction || !task.why || !task.hint) return false;
+      if (!task || !task.title || !task.instruction || !task.why || !task.hint || typeof task.pattern !== "string" || !safeRegExp(task.pattern) || (task.outputPattern != null && (!safeRegExp(task.outputPattern) || !task.outputPattern))) return false;
     }
   }
-  return PROJECTS.length === 14 && CAPSTONE.tasks.length === 14 && Object.keys(PROJECT_REVIEWS).length === 15;
+  return PROJECTS.length === 14 && CAPSTONE.tasks.length === 14 && ids.size === 15 && Object.keys(PROJECT_REVIEWS).length === 15;
 }
 
 export const ProjectApp = {
-  mount, activate, terminalWork, persistAfterCommand, refreshCurrent,
+  mount, activate, leaveProject, terminalWork, persistAfterCommand, refreshCurrent,
+  readProjectWorld, saveProjectWorld, resetProject,
   catalog: () => PROJECTS.map((project) => ({ id: project.id, title: project.title, tasks: project.tasks.map(({ title, hint }) => ({ title, hint })), review: reviewFor(project) })),
   capstoneCatalog: () => ({ tasks: CAPSTONE.tasks.map(({ title, hint }) => ({ title, hint })), review: reviewFor(CAPSTONE) }),
 };
@@ -506,12 +657,16 @@ if (typeof window !== "undefined") {
       if (!project || !review || !completedTasks(project).every(Boolean)) return;
       const feedback = answerButton.closest(".toa-review")?.querySelector(".toa-review-feedback");
       if (Number(answerButton.dataset.answerIndex) === review.answer) {
-        localStorage.setItem(REVIEW_PREFIX + project.id, "passed");
+        markReviewPassed(project);
         if (feedback) feedback.textContent = review.explain;
         setTimeout(() => terminalWork(document.querySelector("#pageView")), 250);
       } else if (feedback) {
         feedback.textContent = "Пока неверно. Вернись к задаче и объяснению «зачем», затем попробуй ещё раз.";
       }
+      return;
+    }
+    if (event.target.closest("[data-project-free-terminal]")) {
+      leaveProject();
       return;
     }
     const projectButton = event.target.closest("[data-project]");
